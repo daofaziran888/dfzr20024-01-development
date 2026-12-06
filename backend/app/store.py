@@ -15,9 +15,14 @@ class Store:
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
+        self.active_col = ContextVar("workbench_collection_transaction", default=None)
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
+            )
+            # 接单流程等跨模块领域聚合使用独立集合表，避免改变 20 个标准模块的概览口径。
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS collections (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
             )
             db.executemany(
                 "INSERT OR IGNORE INTO modules VALUES (?,?)",
@@ -51,6 +56,38 @@ class Store:
             "SELECT records FROM modules WHERE name=?", (module,)
         ).fetchone()
         return json.loads(row[0]) if row else []
+
+    @staticmethod
+    def read_collection(db, name):
+        row = db.execute(
+            "SELECT records FROM collections WHERE name=?", (name,)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def collection_get(self, name, default=None):
+        """读取一个 JSON 集合（如接单流程聚合）；不存在时返回 default。"""
+        with closing(self.connect()) as db:
+            data = self.read_collection(db, name)
+        return default if data is None else data
+
+    @contextmanager
+    def edit_collection(self, name, default):
+        """对单个 JSON 集合加写事务，yield 可变对象，退出时 upsert 落库。"""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            data = self.read_collection(db, name)
+            if data is None:
+                data = json.loads(json.dumps(default, ensure_ascii=False))
+            token = self.active_col.set((db, name, data))
+            try:
+                yield data
+                db.execute(
+                    "INSERT INTO collections(name, records) VALUES (?,?) "
+                    "ON CONFLICT(name) DO UPDATE SET records=excluded.records",
+                    (name, json.dumps(data, ensure_ascii=False)),
+                )
+            finally:
+                self.active_col.reset(token)
 
     def module_names(self):
         return sorted(SEED_ROWS)

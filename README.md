@@ -71,6 +71,27 @@ npm run dev
 | 装帧修复 | `bind_repair` | 装帧记录 | 古籍编号、装帧类型、修复材料 |
 | 应急方案 | `emergency` | 应急记录 | 方案名称、适用场景、演练日期 |
 
+## 损坏报告接单流程（修复接收工作台）
+
+损坏报告只记录“发现了什么损坏”，接单流程在此基础上按**古籍 + 损坏种类 + 页段**受理：
+
+- 前端新增两个页面（左侧导航可见）：
+  - `/intake` 修复接收工作台：选择一笔**已确认**损坏报告发起修复接收，取得带受理范围的修复接收单；视图按古籍、损坏种类聚合页段与报告来源，展开已派工项可查看报告编号/页段、关联工单、重叠占用与剩余页，一键跳到接单页。
+  - `/repair-tasks` 修复接单工序：按修复接收单的页段工单领取、录入实际开工、登记实际修复结果、提交实物复核，查看只增不改的开工与流转记录。
+  - 工作台右上角「载入 BK-0001 示例场景」可一键演示题目中的 10-13/12-16 虫蛀与封面脱落场景。
+- 后端新增：
+  - `app/services/page_segment.py`：页段解析（`10-13`、`10至13页`、`10,11,12`、`封面` 等）与损坏种类归一化。
+  - `app/services/damage.py`：损坏报告持久化 `报告编号`、`页段`、`起始页/结束页`、`页段明细`；撤回只改状态，依据字段永久保留。
+  - `app/services/intake_flow.py` + `app/routers/intake_flow.py`：接收单、页段工单、审计事件与全部规则；流程数据存独立的 `collections` 表，不改变 20 个标准模块口径。
+- 关键接口（业务失败仍返回 HTTP 200 + `{ok:false,message}`）：
+  - `POST /api/intake/orders`：发起接收；请求带 `damage_id`（或 `报告编号`）与 `idempotency_key`/`申请编号`，网络中断按原报告+原申请重试只找回同一张接收单（响应 `idempotent_replay:true`）。
+  - `GET /api/intake/workbench?古籍编号=&损坏类型=`：按损坏种类返回页段、来源报告、接收单项、剩余页与接单列表。
+  - `POST /api/intake/orders/{id}/dispatch`：派工；按 `(古籍, 损坏种类, 页键)` 去重，已被待领取/已领取/已开工同类工单占用的页段不再生成第二张可开工工单，只建立关联；不同损坏种类（如封面脱落）互不影响。
+  - `GET /api/repair-tasks/claim-list`、`POST /api/repair-tasks/{id}/claim|start|results|reinspect|actions`：领取、实际开工、结果登记、实物复核。
+  - 撤回损坏报告走既有 `POST /api/damage/{id}/actions {"action":"撤回记录"}`（另有 `/api/damage/{id}/withdraw` 别名）。
+- 依据规则：页段是否可登记修复结果，按**当前仍为已确认且未撤回**的报告实时计算。报告撤回后，仍被其他有效报告覆盖的页段（如 12-13 页）可继续登记；失去全部依据的页段（如 10-11 页）返回 `blocked_pages` 与「须先实物复核」判定，复核通过后恢复；原开工记录与事件流始终可查。
+- 回归测试：`backend/tests/test_intake_workflow.py` 覆盖幂等重试、重叠去重、种类隔离、撤回依据独立性、结果门禁、实物复核与审计留痕。
+
 ## 约定
 
 - 全部模块共享`frontend/src/views/WorkbenchView.vue|tsx`和一套资源路由。
